@@ -1,96 +1,81 @@
-name: Try to Create OCI VM
-# It will run every 5 minutes.
+name: OCI ARM single-attempt provisioner
+
 on:
   schedule:
-    - cron: "*/5 * * * *"
-  # Allows you to manually run this workflow from the Actions tab
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
-env:
-  COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
-  IMAGE_ID: "ocid1.image.oc1.ap-singapore-1.aaaaaaaa5a3xwkk5vaichk47fms2uzvsqeriats2uorf6kwgq3l3nwrbhipa"
-  SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
-  AD_NAME: "KClJ:AP-SINGAPORE-1-AD-1"
-  OCI_CLI_REGION: "ap-singapore-1"
-  OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
-  OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
-  OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
-  OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: oci-arm-provision
+  cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  provision:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Cache pip packages
-        id: cache-pip
-        uses: actions/cache@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          path: ~/.local
-          key: ${{ runner.os }}-pip-oci-cli-v1
+          python-version: '3.11'
+          cache: pip
 
-      - name: Add OCI CLI to path
-        run: echo "$HOME/.local/bin" >> $GITHUB_PATH
+      - name: Install pinned SDK
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Setup OCI CLI and Try to Create VM
-        id: create_vm
-        # This forces the job to succeed so the cache will save.
-        continue-on-error: true 
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -v
+
+      - name: One guarded launch attempt
+        id: provision
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+          OCI_COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+          OCI_SUBNET_ID: ${{ secrets.OCI_SUBNET_ID }}
+          IMAGE_ID: ${{ secrets.IMAGE_ID }}
+          AD_NAME: ${{ secrets.AD_NAME }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: python scripts/provision.py
+
+      - name: Disable this workflow when stopped
+        if: ${{ always() && steps.provision.outputs.stop != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          set -o pipefail
-
-          pip install oci-cli
-
-          mkdir -p ~/.oci
-          echo "${{ secrets.OCI_CLI_KEY_CONTENT }}" > ~/.oci/oci_api_key.pem
-          chmod 600 ~/.oci/oci_api_key.pem
-
-          echo "[DEFAULT]" > ~/.oci/config
-          echo "user=${{ secrets.OCI_CLI_USER }}" >> ~/.oci/config
-          echo "tenancy=${{ secrets.OCI_CLI_TENANCY }}" >> ~/.oci/config
-          echo "fingerprint=${{ secrets.OCI_CLI_FINGERPRINT }}" >> ~/.oci/config
-          echo "key_file=~/.oci/oci_api_key.pem" >> ~/.oci/config
-          echo "region=${{ env.OCI_CLI_REGION }}" >> ~/.oci/config
-          echo "${{ secrets.SSH_PUBLIC_KEY }}" > /home/runner/my_ssh_key.pub
-
-          # Run the command, capture ALL output, and use '|| true' to prevent the script from exiting early.
-          OCI_OUTPUT=$(oci compute instance launch \
-            --compartment-id "$COMPARTMENT_ID" \
-            --availability-domain "$AD_NAME" \
-            --shape "VM.Standard.A1.Flex" \
-            --shape-config '{"ocpus":4,"memoryInGBs":24}' \
-            --subnet-id "$SUBNET_ID" \
-            --image-id "$IMAGE_ID" \
-            --ssh-authorized-keys-file "/home/runner/my_ssh_key.pub" \
-            --assign-public-ip true \
-            --display-name "coolify-vm" \
-            --boot-volume-size-in-gbs 200 2>&1 || true)
-
-          # Store the log as a GitHub step output
-          echo "log_data<<EOF" >> $GITHUB_OUTPUT
-          echo "$OCI_OUTPUT" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-
-          # Check the log content for an error string.
-          if echo "$OCI_OUTPUT" | grep -q '"lifecycle-state": "PROVISIONING"'; then
-            echo "Success! 'PROVISIONING' state found in output."
-            exit 0
-          else
-            echo "Error: Success string not found in OCI output. Failing the step."
+          set -euo pipefail
+          gh api --method PUT "repos/$GH_REPO/actions/workflows/create-vm.yml/disable"
+          state=$(gh api "repos/$GH_REPO/actions/workflows/create-vm.yml" --jq '.state')
+          if [ "$state" != "disabled_manually" ]; then
+            printf '%s\n' 'Workflow disable readback failed.' >&2
             exit 1
           fi
 
-      - name: Send Discord Notification
+      - name: Write sanitized summary
         if: always()
-        uses: sarisia/actions-status-discord@v1.15.4
-        with:
-          webhook: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          title: "OCI VM Status: ${{ steps.create_vm.outcome }}"
-          status: ${{ steps.create_vm.outcome }}
-          color: ${{ steps.create_vm.outcome == 'success' && '0x28a745' || '0xdc3545' }}
-          description: |
-            Attempt to create A1.Flex VM.
-            **Status:** `${{ steps.create_vm.outcome }}`
-
-            **Log Output:**
-            ```json
-            ${{ steps.create_vm.outputs.log_data }}
-            ```
+        env:
+          PROVISION_STATUS: ${{ steps.provision.outputs.status }}
+          PROVISION_STOP: ${{ steps.provision.outputs.stop }}
+          # Fail-closed defaults are applied by the summary below.
+        run: |
+          python - <<'PY'
+          import os
+          status = os.environ.get('PROVISION_STATUS') or 'not_run'
+          stop = os.environ.get('PROVISION_STOP') or 'true'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+              stream.write(f'## OCI ARM result\n\nStatus: `{status}`\n\nStop: `{stop}`\n')
+              stream.write('\nOnly capacity / HTTP 429 before verification permits another scheduled attempt.\n')
+              stream.write('\nSee the disable step outcome; a failed disable/readback requires manual intervention.\n')
+          PY

@@ -1,167 +1,71 @@
-# OCI Always Free Arm (A1.Flex) VM Creator
+# OCI Always Free ARM：单次尝试、安全停止
 
-[![Try to Create OCI VM](https://github.com/heykapil/oci-free-arm-instance/actions/workflows/create-vm.yml/badge.svg)](https://github.com/heykapil/oci-free-arm-instance/actions/workflows/create-vm.yml)
+用 OCI Python SDK 在账户 **Home Region** 尝试创建一台 `VM.Standard.A1.Flex`。
+固定名称 `oci-osaka-arm`、**2 OCPU / 12 GB RAM**、**50 GB 启动卷 / 10 VPU/GB**；不启用自动性能调整，不自动切换规格、区域、镜像或 AD。
 
-This repository contains a GitHub Actions workflow that automatically tries to provision an "Always Free" `VM.Standard.A1.Flex` (Arm) compute instance in your Oracle Cloud Infrastructure (OCI) account.
+依据 [Oracle Always Free 官方说明](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)：A1 当前免费额度相当于 2 OCPU / 12 GB，启动卷与块存储合计 200 GB。不是旧教程中的 4 OCPU / 24 GB。免费政策可能变化，请自行核对控制台额度与账单；本工具不保证账户永不产生费用，也不管理备份、网络等其他资源。
 
-This is necessary because the "Always Free" Arm instances are a popular resource and are often unavailable due to high demand, resulting in an `"Out of host capacity."` error. You can try to upgrade to `pay as you go` plan which has a very good chance of getting available instance. Be sure to remain in free limits and check your costs frequently.
+## 配置与运行
 
-## Features
+在自己的 fork → Settings → Secrets and variables → Actions 添加这 **10 个 Secrets**：
 
-* **Fully Automated:** Runs entirely within GitHub Actions. You don't need to run anything on your local machine.
-* **Persistent:** The workflow runs on a 10-minute schedule, continuously retrying until it successfully provisions your VM.
-* **Secure:** All sensitive credentials, keys, and IDs are stored in encrypted GitHub Secrets. The repository itself contains no private information and is safe to be public.
-* **Fast:** Uses GitHub's caching to store the `oci-cli` installation, so subsequent runs are much faster.
-* **Informative:** Sends detailed notifications to a Discord channel on every attempt, showing the full success or error log (e.g., "Out of host capacity").
+| Secret | 内容 |
+| --- | --- |
+| `OCI_CLI_USER` | API 用户 OCID |
+| `OCI_CLI_TENANCY` | Tenancy OCID |
+| `OCI_CLI_FINGERPRINT` | API 密钥指纹 |
+| `OCI_CLI_KEY_CONTENT` | 完整 PEM 私钥内容；不是文件路径 |
+| `OCI_CLI_REGION` | Home Region 标识，如 `ap-osaka-1` |
+| `OCI_COMPARTMENT_ID` | 实例目标 compartment，可为根 tenancy |
+| `OCI_SUBNET_ID` | 已有、可用且允许公网 IP 的 subnet OCID |
+| `IMAGE_ID` | 该区域明确的 Ubuntu 24.04 aarch64 镜像 OCID |
+| `AD_NAME` | 账户在该区域的完整 AD 名称 |
+| `SSH_PUBLIC_KEY` | 单行 SSH 公钥；不是 SSH 私钥 |
 
----
+API 用户必须能读取 tenancy、区域订阅、全部活动子 compartments、全部实例与卷、AD、指定网络和镜像，以及创建目标实例。任何资源读取被拒绝都会停止；不会因为权限不足而跳过资源。网络可放在同 tenancy 的另一个已枚举 compartment。
 
-## How to Use
+在 Actions 中手动运行工作流。每小时 UTC 第 `7,22,37,52` 分钟安排一次；GitHub 调度仅为 best-effort，可能延迟或漏发。每次执行最多调用一次 launch，没有内部重试循环；launch 禁用 SDK 重试。
 
-To use this, you need to **Fork** this repository and set up your OCI credentials as GitHub Secrets.
+工作流只使用内置 `github.token`（`contents: read`、`actions: write`），**不需要自定义 PAT 或 Discord webhook**。成功、发现已有 A1、配置/权限/配额错误、结果不确定或步骤未执行时，都会尝试禁用自己的 `create-vm.yml`，再读取状态验证。禁用或回读失败会使任务失败，请立即手动禁用并检查账户。
 
-### Prerequisites
+## 本地只读检查
 
-* An Oracle Cloud Infrastructure (OCI) "Always Free" account.
-* A GitHub account.
-* A Discord server/channel to receive notifications.
+使用 Python 3.11；先通过安全方式将上述同名变量注入当前进程，不要把私钥写入仓库或命令行。
 
----
+```sh
+python -m pip install -r requirements.txt
+python scripts/provision.py --check-only
+```
 
-## Step 1: Fork This Repository
+`--check-only` 执行相同的只读预检，从不 launch，也不调用 GitHub。测试不依赖 OCI SDK、不访问云端；Python 依赖仅标准库，workflow shell 测试另需 Bash：
 
-Click the **"Fork"** button at the top-right of this page. This will create a copy of this repository in your own GitHub account. All the following steps will be done on **your fork**.
+```sh
+python -m unittest discover -s tests -v
+```
 
-## Step 2: Generate Your OCI API Credentials
+## 安全边界与结果
 
-This is the most detailed step. You need to gather **11 pieces of information** from your OCI account and your computer.
+- 通过 `get_tenancy.home_region_key` 和区域订阅映射验证 Home Region。
+- 用 `access_level=ANY`、`compartment_id_in_subtree=True` 枚举活动子 compartments，包含根 tenancy，并逐个读取；列表分页不得丢失。任何一个读取失败都不创建。
+- 每次尝试前枚举所有 compartments 的实例；除 `TERMINATED` 外，只要任何位置存在 A1（包括 `STOPPED`、`TERMINATING`、其他名字）就停止，不会声称新建成功。
+- 枚举全部 compartments、全部 AD 的启动卷与块卷，计算所有非 `TERMINATED` 卷；现有大小加 50 GB 超过 200 GB 就停止。
+- 验证 subnet、AD、Ubuntu 24.04 aarch64 镜像及 A1 兼容性。launch 使用固定配额、SSH 公钥元数据与由 tenancy / region / 名称派生的稳定 UUID5 幂等 token。
+- launch 返回后必须 `get_instance` 回读同一实例并核对规格、位置、名称和状态，才报告 `created`。这只验证 OCI 接受创建，不表示系统或 SSH 已就绪。
+- 仅明确的容量不足或回读前的 HTTP 429 允许下次调度。超时、未知结果、创建后回读失败：`stop=true`、非零退出，先在控制台确认，**不要盲目重启**。
+- 日志只有脱敏 JSON：`status`、`stop`、`instance_id`、`reason`；不输出完整 OCI 响应、私钥或配置。
 
-### A. Core IDs (Tenancy, User, Region)
+| status | 退出码 | stop | 含义 |
+| --- | --- | --- | --- |
+| `created` | 0 | true | 新建结果已回读验证，停止调度 |
+| `existing` | 0 | true | 已有 A1，未调用 launch |
+| `checked` | 0 | true | 本地只读预检通过，未创建 |
+| `capacity` / `throttled` | 0 | false | 本次未确认创建，下次调度可再试 |
+| `error` / `uncertain` | 非零 | true | 需要人工检查，停止调度 |
 
-1.  Log in to your OCI Console.
-2.  **Tenancy OCID:** Click your **Profile icon** (top right) -> **Tenancy: [your\_tenancy\_name]**.
-    * Copy the **OCID** value. This is your `OCI_CLI_TENANCY`.
-    * *Note: For "Always Free" accounts, this is also your `COMPARTMENT_ID`.*
-3.  **User OCID:** Click your **Profile icon** -> **User Settings**.
-    * Copy the **OCID** value. This is your `OCI_CLI_USER`.
-4.  **Region Identifier:** Look in the top-right corner of the console (e.g., "Singapore").
-    * Hover over it or click it to find the identifier (e.g., `ap-singapore-1`). This is your `OCI_CLI_REGION`.
+工作流的绿色状态不等于创建成功，请看 `status` 和摘要。修正问题、检查云端资源后，才手动重新启用工作流。
 
-### B. OCI API Key (Private Key & Fingerprint)
-
-1.  On the same **User Settings** page, click **"API Keys"** from the left-hand menu.
-2.  Click the **"Add API Key"** button.
-3.  Select **"Generate API Key Pair"**.
-4.  Click **"Download Private Key"** and save the `oci_api_key.pem` file. **Do not lose this file.**
-5.  Click the **"Add"** button.
-6.  A "Configuration File Preview" will pop up. From this box, copy the `fingerprint` value. This is your `OCI_CLI_FINGERPRINT`.
-
-### C. VM-Specific IDs (Subnet, Image, AD)
-
-1.  **Subnet ID:**
-    * Go to the OCI Console menu (☰) -> **Networking** -> **Virtual Cloud Networks**.
-    * Click on your VCN (there is likely one default VCN).
-    * Click on **"Subnets"** in the left menu.
-    * Click on your public subnet (e.g., `Public Subnet ...`).
-    * Copy the **OCID** of the subnet. This is your `SUBNET_ID`.
-2.  **Availability Domain (AD) Name:**
-    * Go to the OCI Console menu (☰) -> **Compute** -> **Instances**.
-    * Click **"Create Instance"**.
-    * In the **"Placement"** section, look at the **"Availability Domain"** dropdown. You likely only have one.
-    * Copy its name *exactly* as it appears (e.g., `KClJ:AP-SINGAPORE-1-AD-1`). This is your `AD_NAME`.
-3.  **Image ID:**
-    * On the same "Create Instance" page, in the **"Image and shape"** section, click **"Change Image"**.
-    * Select **"Canonical Ubuntu"** (or another OS of your choice).
-    * Click the name of the image (e.g., "Canonical Ubuntu 22.04"). A details panel will slide out.
-    * Copy the **OCID** of the image. This is your `IMAGE_ID`.
-    * You can now cancel the "Create Instance" wizard.
-    * If you still can not find the image, check this website and choose your image and copy ocid mentioned according to region. <https://docs.oracle.com/en-us/iaas/images/>
-    * set this `IMAGE_ID` in your action env.
-4.  **OCPUs and RAM**
-    * The default settings in this action is to provision instance with 2 OCPUs and 12 GB memory.
-    * you can change this in action line 59 `--shape-config '{"ocpus":2,"memoryInGBs":12}' \`
-6. **Boot Volume and Name**
-    * The default settings in this action is to provision instance with `100`GB boot volume with name `coolify-vm`.
-    * you can change bootvolume in action line 65 `--boot-volume-size-in-gbs 100' \`
-    * you can change instance name in same command (action line 64) `--display-name "coolify-vm"`
-   
-### D. Your SSH Public Key
-
-This is the key you will use to log in to your new server.
-
-1.  Open a terminal on your computer.
-2.  Check if you have a key: `cat ~/.ssh/id_rsa.pub`
-3.  **If it shows a key:** Copy the entire output (it starts with `ssh-rsa...`). This is your `SSH_PUBLIC_KEY`.
-4.  **If it shows "No such file":** Run `ssh-keygen -t rsa -b 2048`. Press Enter three times to accept the defaults. Then, run `cat ~/.ssh/id_rsa.pub` again and copy the key.
-
----
-
-## Step 3: Create a Discord Webhook
-
-1.  Open your Discord server. Right-click on a channel name and click **"Edit Channel"**.
-2.  Go to the **"Integrations"** tab.
-3.  Click **"Webhooks"** -> **"New Webhook"**.
-4.  Give it a name (e.g., "OCI Notifier") and click **"Copy Webhook URL"**.
-
----
-
-## Step 4: Configure GitHub Secrets
-
-Go to your forked repository on GitHub.
-
-1.  Click the **"Settings"** tab.
-2.  In the left menu, click **"Secrets and variables"** -> **"Actions"**.
-3.  Click the **"New repository secret"** button for *each* of the 11 secrets listed below.
-
-#### **VM Secrets**
-
-* `OCI_COMPARTMENT_ID` (Value: Your Tenancy OCID from Step 2A)
-* `IMAGE_ID` (Value: Your Image OCID from Step 2C)
-* `OCI_SUBNET_ID` (Value: Your Subnet OCID from Step 2C)
-* `AD_NAME` (Value: Your Availability Domain name from Step 2C)
-* `SSH_PUBLIC_KEY` (Value: The `ssh-rsa...` key from Step 2D)
-
-#### **Authentication Secrets**
-
-* `OCI_CLI_REGION` (Value: Your region from Step 2A, e.g., `ap-singapore-1`)
-* `OCI_CLI_USER` (Value: Your User OCID from Step 2A)
-* `OCI_CLI_TENANCY` (Value: Your Tenancy OCID from Step 2A)
-* `OCI_CLI_FINGERPRINT` (Value: The fingerprint from Step 2B)
-* `OCI_CLI_KEY_CONTENT` (Value: Open the `oci_api_key.pem` file you downloaded in Step 2B with a text editor. Copy the *entire contents*, from `-----BEGIN PRIVATE KEY-----` to `-----END PRIVATE KEY-----`, and paste it here.)
-
-#### **Notification Secret**
-
-* `DISCORD_WEBHOOK_URL` (Value: The URL you copied from Discord in Step 3)
-
----
-
-## Step 5: Run the Workflow
-
-You're all set! Now you just need to start the process.
-
-1.  Go to the **"Actions"** tab of your forked repository.
-2.  In the left sidebar, click on **"Try to Create OCI VM"**.
-3.  You will see a message: "This workflow has a `workflow_dispatch` event." Click the **"Run workflow"** button on the right, and then **"Run workflow"** again.
-
-This will start the first run. From now on, the `schedule` will automatically run it every 10 minutes. You can check the "Actions" tab to see the logs from each run. You will also get a notification in Discord every time it tries.
-
----
-
-## 🚨 CRITICAL: What to Do on Success
-
-One day, you will get a **green "success"** notification in Discord. This means your VM has been created!
-
-As soon as you see this, you **MUST** disable the workflow.
-
-1.  Go to the **"Actions"** tab in your repository.
-2.  Click on **"Try to Create OCI VM"** in the sidebar.
-3.  Click the **three-dot (...)** menu on the right.
-4.  Click **"Disable workflow"**.
-
-If you do not do this, the action will continue running every 10 minutes and will try to create *another* VM, which will just fill your logs with errors.
-
-Your VM will be provisioning in the OCI console. You can now log in using the SSH key you provided.
+**并发限制：** GitHub concurrency 只串行化本仓库此工作流，不是 OCI 账户级锁。启动前务必手动停掉其他仓库、脚本和控制台的并行创建操作；预检与创建不是原子事务，幂等 token 也不是永久锁。不要并行运行本地 launcher。失败时本工具不会自动删除已有实例或卷。
 
 ## License
 
-This repository is available under the [MIT License](LICENSE).
+[MIT](LICENSE)。基于 heykapil/oci-free-arm-instance 重写安全执行逻辑。
