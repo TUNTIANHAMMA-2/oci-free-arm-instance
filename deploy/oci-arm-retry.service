@@ -1,0 +1,26 @@
+[Unit]
+Description=OCI Debian 13 ARM guarded provisioning retry
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=oci-arm-retry
+Group=oci-arm-retry
+WorkingDirectory=/opt/oci-arm-retry
+EnvironmentFile=/etc/oci-arm-retry/environment
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/oci-arm-retry/.venv/bin/python -u scripts/retry.py --interval 90 --state-dir /var/lib/oci-arm-retry
+Restart=no
+StateDirectory=oci-arm-retry
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/oci-arm-retry
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

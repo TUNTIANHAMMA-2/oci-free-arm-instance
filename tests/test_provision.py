@@ -104,7 +104,7 @@ class FakeClients:
             ("block", "list_boot_volumes"): [],
             ("network", "get_subnet"): NS(id=env["OCI_SUBNET_ID"], compartment_id=env["OCI_CLI_TENANCY"], lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, availability_domain=None),
             ("compute", "get_image_shape_compatibility_entry"): NS(shape="VM.Standard.A1.Flex"),
-            ("compute", "get_image"): NS(id=env["IMAGE_ID"], lifecycle_state="AVAILABLE", operating_system="Canonical Ubuntu", operating_system_version="24.04", display_name="Canonical-Ubuntu-24.04-aarch64-2026.11.01-0"),
+            ("compute", "get_image"): NS(id=env["IMAGE_ID"], lifecycle_state="AVAILABLE", operating_system="Debian", operating_system_version="13", display_name="debian-13-arm64", compartment_id=env["OCI_CLI_TENANCY"]),
             ("compute", "launch_instance"): NS(id="ocid1.instance.oc1.ap-osaka-1.created"),
             ("compute", "get_instance"): NS(id="ocid1.instance.oc1.ap-osaka-1.created", shape="VM.Standard.A1.Flex", compartment_id=env["OCI_COMPARTMENT_ID"], availability_domain=env["AD_NAME"], display_name="oci-osaka-arm", lifecycle_state="PROVISIONING", shape_config=NS(ocpus=2, memory_in_gbs=12)),
         }
@@ -297,8 +297,8 @@ class ProvisionTests(unittest.TestCase):
                 setattr(self.clients.routes["network", "get_subnet"], field, value)
                 self.assert_blocked("invalid_subnet")
 
-    def test_image_must_be_available_ubuntu_2404_aarch64(self):
-        for field, value in (("id", "wrong"), ("lifecycle_state", "DISABLED"), ("operating_system", "Oracle Linux"), ("operating_system_version", "22.04"), ("display_name", "Canonical-Ubuntu-24.04-x86_64"), ("display_name", "not-aarch64pretend")):
+    def test_image_must_be_available_debian_13_arm(self):
+        for field, value in (("id", "wrong"), ("lifecycle_state", "DISABLED"), ("operating_system", "Canonical Ubuntu"), ("operating_system", "Oracle Linux"), ("operating_system_version", "12"), ("operating_system_version", "13.1"), ("display_name", "debian-13-x86_64"), ("display_name", "not-aarch64pretend"), ("display_name", "debian-13-arm64evil")):
             with self.subTest(field=field, value=value):
                 self.clients = FakeClients()
                 setattr(self.clients.routes["compute", "get_image"], field, value)
@@ -479,6 +479,12 @@ class ProvisionTests(unittest.TestCase):
             self.invoke(check=False)
             tokens.append(self.clients.calls_for("compute", "launch_instance")[0][1]["opc_retry_token"])
         self.assertEqual(tokens[0], tokens[1])
+
+    def test_custom_image_must_belong_to_known_compartment(self):
+        for owner in (None, "ocid1.compartment.oc1..foreign"):
+            with self.subTest(owner=owner):
+                self.clients.routes["compute", "get_image"].compartment_id = owner
+                self.assert_blocked("invalid_image")
 
 
 if __name__ == "__main__":

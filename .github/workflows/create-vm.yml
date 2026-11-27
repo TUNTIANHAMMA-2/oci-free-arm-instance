@@ -1,8 +1,7 @@
 name: OCI ARM single-attempt provisioner
 
 on:
-  schedule:
-    - cron: '7,22,37,52 * * * *'
+
   workflow_dispatch:
 
 permissions:

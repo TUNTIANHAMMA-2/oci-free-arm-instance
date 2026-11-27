@@ -89,10 +89,10 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(len(calls), expected_calls)
                 self.assertFalse(any(call.startswith("sleep ") for call in calls))
 
-    def test_workflow_contract_uses_safe_schedule_secrets_and_stop_guard(self):
+    def test_workflow_contract_is_manual_only_with_safe_stop_guard(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         for expected in (
-            "cron: '7,22,37,52 * * * *'", "workflow_dispatch:",
+            "workflow_dispatch:",
             "contents: read", "actions: write", "group: oci-arm-provision",
             "cancel-in-progress: false", "timeout-minutes: 10",
             "actions/checkout@v4", "actions/setup-python@v5",
@@ -102,6 +102,8 @@ class WorkflowTests(unittest.TestCase):
             "run: python scripts/provision.py",
         ):
             self.assertIn(expected, text)
+        self.assertNotIn("schedule:", text)
+        self.assertNotIn("cron:", text)
         self.assertNotIn("continue-on-error", text)
         self.assertNotIn("DISCORD", text)
         # GitHub expressions belong in env / conditions, never shell bodies.

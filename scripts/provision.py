@@ -154,9 +154,10 @@ def main(argv=None, environ=None, client_factory=None):
             raise GuardError("invalid_subnet")
         image = clients.compute.get_image(config["IMAGE_ID"]).data
         if (image.id != config["IMAGE_ID"] or image.lifecycle_state != "AVAILABLE"
-                or image.operating_system != "Canonical Ubuntu"
-                or image.operating_system_version != "24.04"
-                or not re.search(r"(?:^|[-_])aarch64(?:[-_]|$)", image.display_name or "")):
+                or image.compartment_id not in compartments
+                or image.operating_system != "Debian"
+                or image.operating_system_version != "13"
+                or not re.search(r"(?:^|[-_])(?:arm64|aarch64)(?:[-_]|$)", image.display_name or "")):
             raise GuardError("invalid_image")
         compatible = clients.compute.get_image_shape_compatibility_entry(image.id, "VM.Standard.A1.Flex").data
         if compatible.shape != "VM.Standard.A1.Flex":
