@@ -21,22 +21,73 @@ def disable_script():
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_disable_uses_own_workflow_and_verifies_readback(self):
-        script = disable_script()
+    def run_disable(self, **changes):
         with tempfile.TemporaryDirectory() as directory:
             startup = Path(directory) / "fake-gh.sh"
             calls = Path(directory) / "calls"
-            startup.write_text('gh() {\n  printf "%s\\n" "$*" >> "$CALL_LOG"\n  if [ "$2" = "--method" ]; then return "$DISABLE_RC"; fi\n  printf "%s\\n" "$WORKFLOW_STATE"\n}\n', encoding="utf-8")
-            base_env = dict(os.environ, BASH_ENV=startup.as_posix(), CALL_LOG=calls.as_posix(), GH_REPO="example/arm-retry", GH_TOKEN="fake-token", DISABLE_RC="0", WORKFLOW_STATE="disabled_manually")
-            process = subprocess.run([shutil.which("bash"), "-c", script], env=base_env, capture_output=True, text=True, check=False)
-            self.assertEqual(process.returncode, 0, process.stderr)
-            self.assertEqual(calls.read_text().splitlines(), [
-                "api --method PUT repos/example/arm-retry/actions/workflows/create-vm.yml/disable",
-                "api repos/example/arm-retry/actions/workflows/create-vm.yml --jq .state",
-            ])
-            for changes in ({"DISABLE_RC": "1"}, {"WORKFLOW_STATE": "active"}):
-                process = subprocess.run([shutil.which("bash"), "-c", script], env=dict(base_env, **changes), capture_output=True, text=True, check=False)
+            startup.write_text(textwrap.dedent('''\
+                gh() {
+                  printf '%s\\n' "$*" >> "$CALL_LOG"
+                  if [ "$2" = "--method" ]; then return "$DISABLE_RC"; fi
+                  count=0
+                  if [ -f "$READ_COUNT" ]; then read -r count < "$READ_COUNT"; fi
+                  count=$((count + 1))
+                  printf '%s\\n' "$count" > "$READ_COUNT"
+                  if [ "$count" -le "$ACTIVE_READS" ]; then
+                    printf '%s\\n' active
+                  else
+                    printf '%s\\n' "$WORKFLOW_STATE"
+                  fi
+                  return "$GET_RC"
+                }
+                sleep() { printf 'sleep %s\\n' "$*" >> "$CALL_LOG"; }
+                '''), encoding="utf-8")
+            env = dict(BASH_ENV=startup.as_posix(), CALL_LOG=calls.as_posix(),
+                       READ_COUNT=(Path(directory) / "read-count").as_posix(),
+                       GH_REPO="example/arm-retry", GH_TOKEN="fake-token",
+                       DISABLE_RC="0", GET_RC="0", ACTIVE_READS="0",
+                       WORKFLOW_STATE="disabled_manually")
+            env.update(changes)
+            process = subprocess.run([shutil.which("bash"), "-c", disable_script()], env=env,
+                                     capture_output=True, text=True, check=False)
+            return process, calls.read_text().splitlines()
+
+    def test_disable_uses_own_workflow_and_verifies_readback(self):
+        process, calls = self.run_disable()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(calls, [
+            "api --method PUT repos/example/arm-retry/actions/workflows/create-vm.yml/disable",
+            "api repos/example/arm-retry/actions/workflows/create-vm.yml --jq .state",
+        ])
+
+    def test_disable_readback_retries_stale_active_state(self):
+        process, calls = self.run_disable(ACTIVE_READS="1")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(calls, [
+            "api --method PUT repos/example/arm-retry/actions/workflows/create-vm.yml/disable",
+            "api repos/example/arm-retry/actions/workflows/create-vm.yml --jq .state",
+            "sleep 2",
+            "api repos/example/arm-retry/actions/workflows/create-vm.yml --jq .state",
+        ])
+
+    def test_disable_readback_exhaustion_fails_with_static_reason(self):
+        process, calls = self.run_disable(WORKFLOW_STATE="active")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(process.stderr, "Workflow disable readback failed.\n")
+        self.assertEqual(calls, [
+            "api --method PUT repos/example/arm-retry/actions/workflows/create-vm.yml/disable",
+        ] + [item for attempt in range(6) for item in (
+            (["sleep 2"] if attempt else []) +
+            ["api repos/example/arm-retry/actions/workflows/create-vm.yml --jq .state"]
+        )])
+
+    def test_disable_http_failures_are_not_retried_or_accepted(self):
+        for changes, expected_calls in (({"DISABLE_RC": "1"}, 1), ({"GET_RC": "1"}, 2)):
+            with self.subTest(changes=changes):
+                process, calls = self.run_disable(**changes)
                 self.assertNotEqual(process.returncode, 0)
+                self.assertEqual(len(calls), expected_calls)
+                self.assertFalse(any(call.startswith("sleep ") for call in calls))
 
     def test_workflow_contract_uses_safe_schedule_secrets_and_stop_guard(self):
         text = WORKFLOW.read_text(encoding="utf-8")

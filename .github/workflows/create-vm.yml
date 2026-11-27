@@ -57,11 +57,17 @@ jobs:
         run: |
           set -euo pipefail
           gh api --method PUT "repos/$GH_REPO/actions/workflows/create-vm.yml/disable"
-          state=$(gh api "repos/$GH_REPO/actions/workflows/create-vm.yml" --jq '.state')
-          if [ "$state" != "disabled_manually" ]; then
-            printf '%s\n' 'Workflow disable readback failed.' >&2
-            exit 1
-          fi
+          for attempt in 1 2 3 4 5 6; do
+            state=$(gh api "repos/$GH_REPO/actions/workflows/create-vm.yml" --jq '.state')
+            if [ "$state" = "disabled_manually" ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 6 ]; then
+              sleep 2
+            fi
+          done
+          printf '%s\n' 'Workflow disable readback failed.' >&2
+          exit 1
 
       - name: Write sanitized summary
         if: always()
